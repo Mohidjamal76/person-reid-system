@@ -1,0 +1,361 @@
+================================================================================
+       HOW RE-IDENTIFICATION (ReID) WORKS IN THIS MCMT SYSTEM
+================================================================================
+
+This document explains the Re-Identification pipeline, FAISS usage, cosine
+similarity, temporal constraints, and where Global/Local IDs are stored.
+
+
+================================================================================
+1. OVERALL ReID PIPELINE — STEP BY STEP
+================================================================================
+
+The system follows this exact flow for every frame:
+
+  Frame → YOLOv8 Detection → DeepSORT Tracking → Person Crop → OSNet Feature
+  Extraction → Track-Level Embedding Smoothing → FAISS + DB Matching →
+  Global ID Assignment
+
+Detailed breakdown:
+
+  STEP 1 — DETECTION (YOLOv8)
+    - YOLOv8n detects all persons in the frame.
+    - Only detections with confidence ≥ 0.45 are kept.
+    - Non-Maximum Suppression (NMS) removes duplicate overlapping boxes.
+    - Output: list of bounding boxes [x1, y1, x2, y2] + confidence scores.
+    - Code: detection/detector.py
+
+  STEP 2 — TRACKING (DeepSORT)
+    - Each camera has its own DeepSORT tracker instance.
+    - DeepSORT assigns a LOCAL track ID to each detected person in that camera.
+    - It uses IoU (Intersection over Union) + appearance features (MobileNet
+      embedder built into DeepSORT) to maintain consistent track IDs across
+      frames within the same camera.
+    - A track must be detected for 3 consecutive frames (n_init=3) to be
+      "confirmed". Unmatched tracks survive for up to 50 frames (max_age=50)
+      before being deleted.
+    - Output: list of confirmed tracks with {track_id, bbox, confirmed}.
+    - Code: tracking/tracker.py
+
+  STEP 3 — PERSON CROP EXTRACTION
+    - For each confirmed track, the person is cropped from the frame using
+      the bounding box.
+    - Minimum crop size: 20px wide × 40px tall (smaller crops are skipped).
+    - Crops are clamped to frame boundaries to avoid out-of-bounds access.
+    - Code: reid/extractor.py → crop_person()
+
+  STEP 4 — FEATURE EXTRACTION (OSNet)
+    - Each person crop is passed through the OSNet (osnet_x1_0) neural network.
+    - OSNet is a lightweight CNN designed specifically for person ReID.
+    - Preprocessing: resize to 256×128, normalize with ImageNet mean/std.
+    - The model outputs a 512-dimensional feature vector (embedding).
+    - The embedding is then:
+        a) Mean-centered (subtract the mean of the vector) — this converts
+           cosine similarity into Pearson correlation, which is more robust.
+        b) L2-normalized (divided by its magnitude) so that the vector has
+           unit length (||v|| = 1).
+    - Batch processing is supported for efficiency (up to 32 crops per batch).
+    - Code: reid/extractor.py → extract_single() and extract_batch()
+
+  STEP 5 — TRACK-LEVEL EMBEDDING SMOOTHING
+    - Raw embeddings from a single frame can be noisy (pose change, partial
+      occlusion, lighting).
+    - To counter this, the system maintains a rolling buffer of the last 10
+      raw embeddings for each (camera_id, track_id) pair.
+    - The "smoothed embedding" is the average of all embeddings in that buffer.
+    - The average is then re-L2-normalized to maintain unit length.
+    - This smoothed embedding is what gets used for matching and storage —
+      it is much more stable than any single-frame embedding.
+    - Code: main.py → process_camera(), lines ~179–194
+    - Storage: self._track_embeddings_buffer dict in MCMTReIDPipeline class
+
+  STEP 6 — GLOBAL ID MATCHING
+    - If the track already has a global ID assigned (looked up via the
+      _track_to_global mapping), the system just updates its embedding
+      periodically (every 5 frames, controlled by EMBEDDING_UPDATE_INTERVAL).
+    - If the track is NEW (no global ID yet), the system tries to match
+      it globally using two strategies:
+
+        Strategy A — FAISS Fast Search (matching/matcher.py)
+          • Queries the FAISS index for the top-5 nearest neighbors.
+          • Applies temporal constraint (only consider matches seen within
+            the last 30 seconds).
+          • Applies adaptive thresholding (different thresholds for same-camera
+            vs cross-camera matches).
+          • Returns the best matching global_id and its similarity score.
+
+        Strategy B — Direct DB Comparison (database/identity_db.py)
+          • Iterates over all identity records in the database.
+          • For each identity, computes the best cosine similarity between
+            the query embedding and ALL embeddings in that identity's buffer
+            (multi-embedding comparison — more robust than just the average).
+          • Also applies temporal constraint and adaptive thresholding.
+          • Returns the best matching global_id and its similarity score.
+
+      The system takes whichever strategy returns the HIGHER score.
+
+    - If a match is found → the new track is assigned the existing global ID.
+    - If NO match is found → a brand new global ID is created.
+    - Code: main.py → _match_globally()
+
+  STEP 7 — VISUALIZATION
+    - Each person's bounding box is drawn with their Global ID and Local
+      Track ID displayed.
+    - All camera views are tiled into a single display window.
+    - Stats overlay shows FPS, total identities, FAISS index size, etc.
+    - Code: visualization/display.py
+
+
+================================================================================
+2. FAISS — HOW IT WORKS AND IS COSINE SIMILARITY USED?
+================================================================================
+
+  YES, COSINE SIMILARITY IS USED. Here is exactly how:
+
+  WHAT IS FAISS?
+    - FAISS (Facebook AI Similarity Search) is a library for efficient
+      similarity search in high-dimensional vector spaces.
+    - Instead of comparing a query embedding against every stored embedding
+      one-by-one (O(n) brute force), FAISS uses optimized indexing structures
+      to perform this search much faster.
+
+  WHICH FAISS INDEX IS USED?
+    - The system uses: faiss.IndexFlatIP (Inner Product index)
+    - "FlatIP" means:
+        • Flat = exact search (no approximation, no quantization)
+        • IP = Inner Product (dot product between vectors)
+
+  HOW COSINE SIMILARITY WORKS WITH FAISS:
+    - Cosine Similarity formula:
+        cos(A, B) = (A · B) / (||A|| × ||B||)
+    
+    - When BOTH vectors are L2-normalized (||A|| = ||B|| = 1), the formula
+      simplifies to:
+        cos(A, B) = A · B  (just the dot product!)
+    
+    - Since ALL embeddings in this system are L2-normalized before being
+      added to FAISS (see Step 4 above), using IndexFlatIP (dot product)
+      is EXACTLY EQUIVALENT to computing cosine similarity.
+    
+    - This is a well-known technique: L2-normalize your vectors, then use
+      inner product search = cosine similarity search.
+
+  FAISS SEARCH PROCESS:
+    1. A query embedding (L2-normalized, 512-D) is reshaped to (1, 512).
+    2. FAISS searches the index for the top-k=5 nearest neighbors.
+    3. FAISS returns:
+       - similarities[]: the dot product scores (= cosine similarities)
+       - indices[]: the row positions in the index
+    4. The code then looks up metadata for each result (global_id, camera_id,
+       timestamp) and applies temporal + threshold filtering.
+
+  FAISS GPU ACCELERATION:
+    - If a CUDA GPU is available, FAISS runs on GPU for even faster search.
+    - Configured via Config.FAISS_USE_GPU.
+    - Code: matching/matcher.py, line 37–39
+
+  FAISS INDEX REBUILD:
+    - Every 500 frames, the FAISS index is completely rebuilt from the
+      identity database to prune out expired/stale embeddings.
+    - Only embeddings younger than IDENTITY_EXPIRY_TIME (300 seconds) are
+      kept in the rebuilt index.
+    - Code: matching/matcher.py → rebuild_index()
+    - Called from: main.py → _periodic_maintenance()
+
+
+================================================================================
+3. TEMPORAL CONSTRAINT — WHY AND HOW IT IS USED
+================================================================================
+
+  WHY IS THE TEMPORAL CONSTRAINT NEEDED?
+    - Without a temporal constraint, the system would try to match a person
+      seen NOW against every person EVER seen — including people who left
+      the scene hours ago.
+    - This causes problems:
+        a) FALSE MATCHES: A new person who looks vaguely similar to someone
+           seen 10 minutes ago would be incorrectly assigned their old ID.
+        b) STALE DATA: Old embeddings may no longer be representative
+           (different lighting, clothing change, etc.).
+        c) PERFORMANCE: Searching through thousands of accumulated old
+           embeddings is wasteful when most are irrelevant.
+        d) ID REUSE ERRORS: In a busy environment, without temporal bounds,
+           every new person would eventually match some old identity just
+           by statistical chance.
+
+  HOW THE TEMPORAL CONSTRAINT IS IMPLEMENTED:
+
+    There are TWO places where temporal constraints are enforced:
+
+    PLACE 1 — FAISS Matcher (matching/matcher.py → query())
+      - After FAISS returns the top-k nearest neighbors, each candidate
+        is checked:
+            time_diff = current_time - metadata["timestamp"]
+            if time_diff > MATCH_TEMPORAL_WINDOW:  # 30 seconds
+                continue  # SKIP this candidate
+      - So even if FAISS finds a very similar embedding, it is REJECTED
+        if it was last seen more than 30 seconds ago.
+
+    PLACE 2 — Direct DB Matcher (database/identity_db.py → find_match())
+      - When iterating over all identity records, each record is checked:
+            time_since_last = current_time - record.last_seen
+            if time_since_last > MATCH_TEMPORAL_WINDOW:  # 30 seconds
+                continue  # SKIP this identity
+      - Same logic: identities not seen recently are excluded from matching.
+
+    PLACE 3 — Identity Expiry (database/identity_db.py → prune_expired())
+      - Identities not seen for IDENTITY_EXPIRY_TIME (300 seconds = 5 min)
+        are permanently deleted from the database.
+      - This is a harder cleanup — the temporal window (30s) just prevents
+        matching, but expiry (300s) actually removes the data.
+
+  TEMPORAL CONSTRAINT VALUES:
+    - MATCH_TEMPORAL_WINDOW = 30.0 seconds
+        → Only match against identities seen in the last 30 seconds.
+    - IDENTITY_EXPIRY_TIME = 300.0 seconds (5 minutes)
+        → Permanently delete identities not seen for 5 minutes.
+
+  ADAPTIVE THRESHOLDS (works alongside temporal constraint):
+    - Same Camera Match:  threshold = 0.70 (STRICTER)
+        → If a person reappears in the SAME camera, we demand high similarity
+          because lighting/angle conditions are similar, so a genuine match
+          should score high.
+    - Cross Camera Match: threshold = 0.40 (LOOSER)
+        → If a person appears in a DIFFERENT camera, we allow lower similarity
+          because different cameras have different angles, lighting, and
+          backgrounds, so even a genuine match may score lower.
+
+
+================================================================================
+4. WHERE ARE GLOBAL IDs AND LOCAL IDs STORED?
+================================================================================
+
+  LOCAL IDs (Track IDs):
+  ──────────────────────
+    WHAT: Per-camera identifiers assigned by DeepSORT. Each camera has its
+          own independent set of track IDs (Camera 1 can have Track 5 and
+          Camera 2 can also have Track 5 — they are different people).
+
+    WHERE STORED:
+      • Inside DeepSORT's internal tracker state
+        → tracking/tracker.py → self.tracker (DeepSort object)
+        → Each track object has a .track_id attribute
+      • Returned in the output of tracker.update() as track["track_id"]
+      • Also stored in the results list in main.py as det["track_id"]
+
+    LIFECYCLE:
+      • Created when DeepSORT confirms a new track (after n_init=3 hits)
+      • Maintained as long as the person is visible + max_age=50 frames
+        after last detection
+      • Destroyed when the person is lost for too long
+
+  GLOBAL IDs:
+  ───────────
+    WHAT: System-wide unique identifiers that persist ACROSS cameras.
+          If Person X walks from Camera 1 to Camera 2, they keep the same
+          Global ID.
+
+    WHERE STORED:
+      • PRIMARY: GlobalIdentityDatabase (database/identity_db.py)
+        → self._identities: dict[int, IdentityRecord]
+           Key = global_id (integer, auto-incrementing from 1)
+           Value = IdentityRecord object containing:
+             - global_id
+             - created_at (timestamp)
+             - last_seen (timestamp)
+             - embedding_buffer (deque of last 50 embeddings, each with
+               camera_id and timestamp)
+             - _avg_embedding (running average of all buffered embeddings)
+             - camera_history (which cameras this person has been seen in)
+             - total_sightings (count)
+             - cameras_seen (set of camera IDs)
+
+      • MAPPING: _track_to_global dict in GlobalIdentityDatabase
+        → self._track_to_global: dict[tuple(camera_id, track_id), global_id]
+        → This is the fast lookup table that maps a (camera, local_track)
+          pair to its assigned global ID.
+        → Example: {(1, 5): 3, (2, 7): 3, (1, 8): 4}
+           means Camera 1 Track 5 and Camera 2 Track 7 are both Global ID 3,
+           and Camera 1 Track 8 is Global ID 4.
+
+      • FAISS INDEX: matching/matcher.py
+        → self.index (faiss.IndexFlatIP) stores the actual embedding vectors.
+        → self.index_metadata (list of dicts) stores parallel metadata:
+           [{"global_id": 3, "camera_id": 1, "timestamp": 1714380000.0}, ...]
+        → This is used for FAST similarity search, not permanent storage.
+           The FAISS index is rebuilt periodically from the identity database.
+
+      • PIPELINE RESULTS: main.py
+        → The process_camera() method returns a list of result dicts:
+           {"camera_id": 1, "track_id": 5, "global_id": 3, "bbox": [...],
+            "match_score": 0.85}
+        → These are passed to the visualizer for display.
+
+    LIFECYCLE:
+      • Created in db.register_new_identity() when no match is found
+      • Updated in db.update_identity() when a matched person is seen again
+      • Expired and pruned after 300 seconds (5 min) of not being seen
+      • The _next_global_id counter only goes up — IDs are never reused
+
+
+================================================================================
+5. SUMMARY OF KEY DATA STRUCTURES
+================================================================================
+
+  ┌─────────────────────────────────┬──────────────────────────────────────┐
+  │ Data Structure                  │ Location                             │
+  ├─────────────────────────────────┼──────────────────────────────────────┤
+  │ Local Track IDs                 │ DeepSORT internal state              │
+  │                                 │ (tracking/tracker.py)                │
+  ├─────────────────────────────────┼──────────────────────────────────────┤
+  │ Global Identity Records         │ _identities dict in                  │
+  │ (embeddings, timestamps, etc.)  │ GlobalIdentityDatabase               │
+  │                                 │ (database/identity_db.py)            │
+  ├─────────────────────────────────┼──────────────────────────────────────┤
+  │ Track→Global ID Mapping         │ _track_to_global dict in             │
+  │                                 │ GlobalIdentityDatabase               │
+  │                                 │ (database/identity_db.py)            │
+  ├─────────────────────────────────┼──────────────────────────────────────┤
+  │ FAISS Embedding Index           │ self.index in CrossCameraMatcher     │
+  │ (for fast similarity search)    │ (matching/matcher.py)                │
+  ├─────────────────────────────────┼──────────────────────────────────────┤
+  │ FAISS Metadata                  │ self.index_metadata list in          │
+  │ (global_id, camera_id, time)    │ CrossCameraMatcher                   │
+  │                                 │ (matching/matcher.py)                │
+  ├─────────────────────────────────┼──────────────────────────────────────┤
+  │ Track Embedding Smoothing       │ _track_embeddings_buffer dict in     │
+  │ Buffer (last 10 raw embeddings) │ MCMTReIDPipeline (main.py)           │
+  ├─────────────────────────────────┼──────────────────────────────────────┤
+  │ Embedding Update Counters       │ _embedding_update_counters dict in   │
+  │ (controls update frequency)     │ MCMTReIDPipeline (main.py)           │
+  └─────────────────────────────────┴──────────────────────────────────────┘
+
+
+================================================================================
+6. ALL RELEVANT CONFIG VALUES (config/config.py)
+================================================================================
+
+  ReID:
+    REID_MODEL_NAME        = osnet_x1_0     (OSNet architecture)
+    REID_EMBEDDING_DIM     = 512            (feature vector dimension)
+    REID_INPUT_SIZE        = (256, 128)     (height × width for OSNet input)
+    REID_BATCH_SIZE        = 32             (max crops per batch)
+
+  Matching:
+    MATCH_THRESHOLD_SAME_CAM  = 0.70  (cosine sim threshold, same camera)
+    MATCH_THRESHOLD_DIFF_CAM  = 0.40  (cosine sim threshold, cross camera)
+    MATCH_TEMPORAL_WINDOW     = 30.0  (seconds, max age for matching)
+    MATCH_MIN_EMBEDDINGS      = 3     (min embeddings before matching)
+
+  Identity Database:
+    MAX_EMBEDDINGS_PER_IDENTITY = 50     (rolling buffer size per person)
+    EMBEDDING_UPDATE_INTERVAL   = 5      (frames between embedding updates)
+    IDENTITY_EXPIRY_TIME        = 300.0  (seconds, delete after 5 min)
+
+  FAISS:
+    FAISS_USE_GPU = True (if CUDA available)
+    FAISS_NPROBE  = 10   (search accuracy trade-off)
+
+
+================================================================================
+END OF DOCUMENT
+================================================================================
